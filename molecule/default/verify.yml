@@ -168,6 +168,15 @@
         name: "{{ 'iproute' if ansible_facts['os_family'] == 'RedHat' else 'iproute2' }}"
         state: present
 
+    # `ufw enable` runs sysctl, which Debian hosts have (procps is priority
+    # important) but the debian12 container image does not.
+    - name: Install procps for ufw
+      ansible.builtin.package:
+        name: procps
+        state: present
+      when:
+        - firewall_test_service == "ufw"
+
     - name: Create dummy interfaces
       ansible.builtin.shell:
         cmd: ip link show {{ item }} || ip link add {{ item }} type dummy
