@@ -33,3 +33,304 @@
       ansible.builtin.assert:
         that:
           - firewall_remove_a_firewall_rule_to_close_port_1337 is not changed
+
+- name: Verify the iptables template
+  hosts: all
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../../defaults/main.yml
+
+  tasks:
+    # The iptables backend is only selected on Alpine, which CI does not
+    # cover, so render the template directly and load it into the container.
+    - name: Render iptables rules with default variables
+      ansible.builtin.template:
+        src: ../../templates/iptables.j2
+        dest: /tmp/iptables-default.rules
+        mode: "0644"
+
+    - name: Render iptables rules with the documented firewall_services example
+      ansible.builtin.template:
+        src: ../../templates/iptables.j2
+        dest: /tmp/iptables-example.rules
+        mode: "0644"
+      vars:
+        firewall_services:
+          - name: ssh
+          - name: https
+          - name: 5353
+            protocol: udp
+          - name: 1234
+            protocol: tcp
+          - name: 1337
+            state: absent
+
+    # These files were rendered from the template before forwarding support
+    # was added, so they prove the default output did not change.
+    - name: Compare rendered iptables rules with the expected files
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "/tmp/{{ item }}"
+        mode: "0644"
+      check_mode: true
+      register: firewall_iptables_compare
+      loop:
+        - iptables-default.rules
+        - iptables-example.rules
+
+    - name: Check that rendered iptables rules are unchanged
+      ansible.builtin.assert:
+        that:
+          - firewall_iptables_compare is not changed
+
+    - name: Render iptables rules with forwarding
+      ansible.builtin.template:
+        src: ../../templates/iptables.j2
+        dest: /tmp/iptables-forwarding.rules
+        mode: "0644"
+      vars:
+        firewall_forwarding:
+          - interfaces:
+              - fwtest0
+              - fwtest1
+
+    - name: Install iptables
+      ansible.builtin.package:
+        name: "{{ 'iptables-nft' if ansible_facts['os_family'] == 'RedHat' else 'iptables' }}"
+        state: present
+
+    - name: Load iptables rules with forwarding
+      ansible.builtin.command:
+        cmd: iptables-restore /tmp/iptables-forwarding.rules
+      changed_when: false
+
+    - name: List iptables FORWARD rules
+      ansible.builtin.command:
+        cmd: iptables -S FORWARD
+      register: firewall_iptables_forward
+      changed_when: false
+
+    - name: Check iptables FORWARD rules
+      ansible.builtin.assert:
+        that:
+          - firewall_iptables_forward.stdout_lines == firewall_iptables_forward_expected
+      vars:
+        firewall_iptables_forward_expected:
+          - "-P FORWARD ACCEPT"
+          - "-A FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT"
+          - "-A FORWARD -i fwtest0 -o fwtest1 -j ACCEPT"
+          - "-A FORWARD -i fwtest1 -o fwtest0 -j ACCEPT"
+          - "-A FORWARD -j REJECT --reject-with icmp-host-prohibited"
+
+    - name: Flush iptables rules
+      ansible.builtin.command:
+        cmd: iptables -F
+      changed_when: false
+
+# The role skips all firewall work on the docker connection, so the plays
+# above only cover the template. To run the ufw and firewalld backends for
+# real, apply the role to the same container with a separate ansible-playbook
+# over the community.docker.docker_api connection, which that check does not
+# match, and read the play recap for idempotence.
+- name: Verify forwarding on the firewall backend
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    # vars/main.yml maps Rocky and AlmaLinux to ufw, which EL does not ship;
+    # use firewalld there, as the role installs it.
+    firewall_test_service: "{{ 'ufw' if ansible_facts['os_family'] == 'Debian' else 'firewalld' }}"
+    firewall_test_command:
+      - "{{ ansible_playbook_python | dirname }}/ansible-playbook"
+      - --inventory
+      - "{{ inventory_hostname }},"
+      - --connection
+      - community.docker.docker_api
+      - --user
+      - root
+      - "{{ playbook_dir }}/forwarding.yml"
+      - --extra-vars
+    firewall_test_defaults:
+      firewall_service: "{{ firewall_test_service }}"
+    firewall_test_forwarding:
+      firewall_service: "{{ firewall_test_service }}"
+      firewall_forwarding:
+        - interfaces:
+            - fwtest0
+            - fwtest1
+      firewall_forwarding_ipv4: true
+      firewall_forwarding_ipv6: true
+
+  tasks:
+    - name: Install iproute
+      ansible.builtin.package:
+        name: "{{ 'iproute' if ansible_facts['os_family'] == 'RedHat' else 'iproute2' }}"
+        state: present
+
+    - name: Create dummy interfaces
+      ansible.builtin.shell:
+        cmd: ip link show {{ item }} || ip link add {{ item }} type dummy
+      loop:
+        - fwtest0
+        - fwtest1
+      changed_when: false
+
+    # Converge installs firewalld, which pulls in D-Bus after the container
+    # booted, so its socket is not listening yet as it would be on a host.
+    - name: Start D-Bus for firewalld
+      ansible.builtin.systemd_service:
+        name: dbus.socket
+        state: started
+      when:
+        - firewall_test_service == "firewalld"
+
+    - name: Read IP forwarding before applying the role
+      ansible.builtin.command:
+        cmd: cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding
+      register: firewall_sysctl_before
+      changed_when: false
+
+    - name: Apply the role with default forwarding variables
+      ansible.builtin.command:
+        argv: "{{ firewall_test_command + [firewall_test_defaults | to_json] }}"
+      environment:
+        ANSIBLE_FORCE_COLOR: "0"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      loop:
+        - first
+        - second
+      register: firewall_test_defaults_runs
+
+    - name: Check that the role is idempotent with default forwarding variables
+      ansible.builtin.assert:
+        that:
+          - firewall_test_defaults_runs.results[1].stdout is search('\sfailed=0\s')
+          - firewall_test_defaults_runs.results[1].stdout is search('\schanged=0\s')
+        fail_msg: "{{ firewall_test_defaults_runs.results[1].stdout_lines }}"
+
+    - name: Read IP forwarding after applying the role
+      ansible.builtin.command:
+        cmd: cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding
+      register: firewall_sysctl_defaults
+      changed_when: false
+
+    - name: Check the forwarding sysctl file
+      ansible.builtin.stat:
+        path: /etc/sysctl.d/90-firewall-forwarding.conf
+      register: firewall_sysctl_file_defaults
+
+    - name: Check that defaults leave IP forwarding untouched
+      ansible.builtin.assert:
+        that:
+          - firewall_sysctl_defaults.stdout == firewall_sysctl_before.stdout
+          - not firewall_sysctl_file_defaults.stat.exists
+
+    - name: List ufw rules with default forwarding variables
+      ansible.builtin.command:
+        cmd: ufw show added
+      register: firewall_ufw_defaults
+      changed_when: false
+      when:
+        - firewall_test_service == "ufw"
+
+    - name: Check that defaults add no ufw route rules
+      ansible.builtin.assert:
+        that:
+          - firewall_ufw_defaults.stdout is not search('route')
+        fail_msg: "{{ firewall_ufw_defaults.stdout_lines }}"
+      when:
+        - firewall_test_service == "ufw"
+
+    - name: List firewalld zones with default forwarding variables
+      ansible.builtin.command:
+        cmd: firewall-cmd --get-active-zones
+      register: firewall_firewalld_defaults
+      changed_when: false
+      when:
+        - firewall_test_service == "firewalld"
+
+    - name: Check that defaults add no firewalld interfaces
+      ansible.builtin.assert:
+        that:
+          - firewall_firewalld_defaults.stdout is not search('fwtest')
+        fail_msg: "{{ firewall_firewalld_defaults.stdout_lines }}"
+      when:
+        - firewall_test_service == "firewalld"
+
+    - name: Apply the role with forwarding
+      ansible.builtin.command:
+        argv: "{{ firewall_test_command + [firewall_test_forwarding | to_json] }}"
+      environment:
+        ANSIBLE_FORCE_COLOR: "0"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      loop:
+        - first
+        - second
+      register: firewall_test_forwarding_runs
+
+    - name: Check that the role is idempotent with forwarding
+      ansible.builtin.assert:
+        that:
+          - firewall_test_forwarding_runs.results[0].stdout is not search('\schanged=0\s')
+          - firewall_test_forwarding_runs.results[1].stdout is search('\sfailed=0\s')
+          - firewall_test_forwarding_runs.results[1].stdout is search('\schanged=0\s')
+        fail_msg: "{{ firewall_test_forwarding_runs.results[1].stdout_lines }}"
+
+    - name: Read IP forwarding with forwarding enabled
+      ansible.builtin.command:
+        cmd: cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding
+      register: firewall_sysctl_forwarding
+      changed_when: false
+
+    - name: Read the forwarding sysctl file
+      ansible.builtin.slurp:
+        src: /etc/sysctl.d/90-firewall-forwarding.conf
+      register: firewall_sysctl_file_forwarding
+
+    - name: Check IP forwarding
+      ansible.builtin.assert:
+        that:
+          - firewall_sysctl_forwarding.stdout_lines == ["1", "1"]
+          - firewall_sysctl_file_forwarding.content | b64decode is search('(?m)^net.ipv4.ip_forward\s*=\s*1$')
+          - firewall_sysctl_file_forwarding.content | b64decode is search('(?m)^net.ipv6.conf.all.forwarding\s*=\s*1$')
+
+    - name: List ufw rules with forwarding
+      ansible.builtin.command:
+        cmd: ufw status verbose
+      register: firewall_ufw_forwarding
+      changed_when: false
+      when:
+        - firewall_test_service == "ufw"
+
+    - name: Check ufw route rules
+      ansible.builtin.assert:
+        that:
+          - firewall_ufw_forwarding.stdout is search('Status:\s+active')
+          - firewall_ufw_forwarding.stdout is search('(?m)^Anywhere on fwtest1\s+ALLOW FWD\s+Anywhere on fwtest0\s*$')
+          - firewall_ufw_forwarding.stdout is search('(?m)^Anywhere on fwtest0\s+ALLOW FWD\s+Anywhere on fwtest1\s*$')
+        fail_msg: "{{ firewall_ufw_forwarding.stdout_lines }}"
+      when:
+        - firewall_test_service == "ufw"
+
+    - name: List firewalld forwarding zone
+      ansible.builtin.command:
+        cmd: firewall-cmd --zone=internal --list-all
+      register: firewall_firewalld_forwarding
+      changed_when: false
+      when:
+        - firewall_test_service == "firewalld"
+
+    - name: Check firewalld forwarding zone
+      ansible.builtin.assert:
+        that:
+          - firewall_firewalld_forwarding.stdout is search('(?m)^\s+interfaces:.*\sfwtest0(\s|$)')
+          - firewall_firewalld_forwarding.stdout is search('(?m)^\s+interfaces:.*\sfwtest1(\s|$)')
+          - firewall_firewalld_forwarding.stdout is search('(?m)^\s+forward:\s+yes$')
+        fail_msg: "{{ firewall_firewalld_forwarding.stdout_lines }}"
+      when:
+        - firewall_test_service == "firewalld"

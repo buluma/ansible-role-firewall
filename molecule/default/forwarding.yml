@@ -1,0 +1,8 @@
+---
+# Applied by verify.yml over the community.docker.docker_api connection.
+- name: Apply the firewall role
+  hosts: all
+  gather_facts: true
+
+  roles:
+    - role: buluma.firewall
