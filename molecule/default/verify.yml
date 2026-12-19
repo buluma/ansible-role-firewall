@@ -138,8 +138,8 @@
   become: true
   gather_facts: true
   vars:
-    # vars/main.yml maps Rocky and AlmaLinux to ufw, which EL does not ship;
-    # use firewalld there, as the role installs it.
+    # The backend the role is expected to pick by itself; it selects which
+    # checks below run.
     firewall_test_service: "{{ 'ufw' if ansible_facts['os_family'] == 'Debian' else 'firewalld' }}"
     firewall_test_command:
       - "{{ ansible_playbook_python | dirname }}/ansible-playbook"
@@ -151,10 +151,8 @@
       - root
       - "{{ playbook_dir }}/forwarding.yml"
       - --extra-vars
-    firewall_test_defaults:
-      firewall_service: "{{ firewall_test_service }}"
+    firewall_test_defaults: {}
     firewall_test_forwarding:
-      firewall_service: "{{ firewall_test_service }}"
       firewall_forwarding:
         - interfaces:
             - fwtest0
